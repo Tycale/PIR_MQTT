@@ -1,71 +1,72 @@
-import paho.mqtt.client as mqtt
-import sys, time, os, urlparse
-from PIRMonitor import PIRState
+import os
+import time
+try:
+    from urllib.parse import urlparse
+except ImportError:  # Python 2 on older Raspberry Pi installations
+    from urlparse import urlparse
 
-UPDATE_TIME = 5*60 # 5 min
+UPDATE_TIME = 5 * 60
+clock = getattr(time, 'monotonic', time.time)
 
-# Inspired from https://www.cloudmqtt.com/docs/python.html
 
-server_uri = os.environ.get('MQTT_SERVER', 'mqtt://localhost:1883')
-username = os.environ.get('MQTT_USERNAME', None)
-password = os.environ.get('MQTT_PASSWORD', None)
-clientid = os.environ.get('MQTT_CLIENT_ID', None)
+class PIRPublisher(object):
+    def __init__(self, topic):
+        self.topic = topic
+        self.connected = False
+        self.last_state = None
+        self.last_sent = None
 
-topic_pir_state = 'state/{}/pir'.format(clientid)
+    def on_connect(self, client, userdata, flags, rc, properties=None):
+        self.connected = rc == 0
+        # The next valid sample must reach a freshly connected broker.
+        self.last_state = None
+        self.last_sent = None
 
-server_parsed = urlparse.urlparse(server_uri)
+    def update(self, client, state, now):
+        if not self.connected or state not in ('ON', 'OFF'):
+            return
+        if state == self.last_state and 0 <= now - self.last_sent < UPDATE_TIME:
+            return
 
-mqttc = mqtt.Client(client_id=clientid)
-if username and password :
-    mqttc.username_pw_set(username, password=password)
-mqttc.connect(server_parsed.hostname, port=server_parsed.port, keepalive=60)
+        # A retained ON could replay stale motion after a restart.
+        rc, _ = client.publish(self.topic, state, qos=0, retain=False)
+        if rc == 0:
+            self.last_state = state
+            self.last_sent = now
+            print("[{}] published PIR state {}".format(
+                time.strftime("%Y-%m-%d %H:%M:%S"), state))
 
-upir = PIRState(32) 
 
-def on_connect(client, userdata, flags, rc):
-    pass
-    #print("rc: " + str(rc))
+def main():
+    import paho.mqtt.client as mqtt
+    from PIRMonitor import PIRState
 
-def on_message(client, obj, msg):
-    #print("received message: {} -- {} -- retained {}".format(msg.topic,
-    #                                          msg.payload, msg.retain))
-    pass
+    server = urlparse(os.environ.get('MQTT_SERVER', 'mqtt://localhost:1883'))
+    client_id = os.environ.get('MQTT_CLIENT_ID')
+    username = os.environ.get('MQTT_USERNAME')
+    password = os.environ.get('MQTT_PASSWORD')
+    publisher = PIRPublisher('state/{}/pir'.format(client_id))
+    client = mqtt.Client(client_id=client_id)
+    if username and password:
+        client.username_pw_set(username, password=password)
+    client.on_connect = publisher.on_connect
+    client.connect(server.hostname, port=server.port or 1883, keepalive=60)
 
-def on_publish(client, obj, mid):
-    pass
-    #print("pulbish: {}, {} ".format(obj, mid))
+    sensor = PIRState(32)
+    try:
+        # Keep callbacks and publishing on the same thread. The systemd
+        # service restarts the process on connection loss or sensor failure.
+        while True:
+            rc = client.loop(timeout=0.2)
+            if rc != 0:
+                raise RuntimeError("MQTT loop stopped (rc={})".format(rc))
+            if not sensor.thread.is_alive():
+                raise RuntimeError("PIR sampling stopped")
+            publisher.update(client, sensor.get_str_pir(), clock())
+    finally:
+        client.disconnect()
+        sensor.finish()
 
-def on_subscribe(client, obj, mid, granted_qos):
-    pass
-    #print("Subscribed: {}, {}, {}".format(mid, granted_qos, obj))
 
-def on_log(client, obj, level, string):
-    print(string)
-
-mqttc.on_message = on_message
-mqttc.on_connect = on_connect
-mqttc.on_publish = on_publish
-mqttc.on_subscribe = on_subscribe
-
-# Uncomment to enable debug messages
-# mqttc.on_log = on_log
-
-# Start subscribe
-mqttc.subscribe(topic_pir_state, qos=0)
-
-# Monitor states + mqtt loop
-rc = 0
-last_pir_state = None
-
-time.sleep(1)
-while rc == 0:
-    pir_state = upir.get_str_pir()
-    fmt_date = time.strftime("%Y-%m-%d %H:%M")
-    if last_pir_state != pir_state:
-        last_pir_state = pir_state
-        print("[{}] publishing new pir state {}".format(fmt_date, upir.get_str_pir()))
-        mqttc.publish(topic_pir_state, upir.get_str_pir())
-    rc = mqttc.loop()
-    time.sleep(0.2)
-print("[{}] exited ! rc: {}".format(fmt_date, rc))
-
+if __name__ == '__main__':
+    main()
